@@ -21,6 +21,9 @@ fx2forge manages that binding entirely in user space:
 No root. No `/usr/share` edits. No distro package surgery. Unplug, replug —
 firmware loads fresh on every attach.
 
+[![The sky above the bench — tide, grove, and meteor weather, live](https://raw.githubusercontent.com/vailuc/ForgeOpenBench/main/docs/images/FOB-observatory-sky.png)](https://vailuc.github.io/ForgeOpenBench/)
+*[the observatory](https://vailuc.github.io/ForgeOpenBench/) — the sky above the bench: the tide, the grove, and the weather of attention, replayable since September*
+
 ## Why this exists
 
 The Hantek 6022BL is a logic analyzer that enumerates as a Saleae clone
