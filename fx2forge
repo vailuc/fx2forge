@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""fx2forge — user-level firmware personality manager for Cypress FX2 instruments.
+
+Cypress FX2-based instruments (Hantek 6022BL/BE, Saleae clones, CWAV,
+SainSmart and friends) carry no firmware of their own: the host uploads it
+on every attach, and the instrument becomes whatever it is fed. Host drivers
+look the firmware up by a canonical FILENAME — so the personality of the
+hardware on your bench is decided by which blob answers to that name.
+
+fx2forge manages that binding in user space: a library of firmware blobs,
+symlink personalities in the driver search path, and per-user settings for
+exotic firmware you supply yourself. No root, no /usr/share edits, no
+distro package surgery. Replug the device after switching — firmware loads
+fresh on each plug.
+
+Zero dependencies beyond Python 3.8+ stdlib.
+"""
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import shutil
+import sys
+import tarfile
+import urllib.request
+from pathlib import Path
+
+VERSION = "0.2.0"
+
+# ---------------------------------------------------------------------------
+# Knowledge base: canonical filenames host software looks up, what they mean,
+# and which VID:PID pairs trigger them. Extensible through user config.
+# ---------------------------------------------------------------------------
+
+KNOWN_CANONICALS = {
+    "fx2lafw-saleae-logic.fw": {
+        "meaning": "Saleae-logic-clone personality slot (sigrok fx2lafw)",
+        "vidpids": ["0925:3881"],
+        "devices": "Hantek 6022BL/BE in LA mode, Saleae Logic clones",
+        "variants": {
+            "saleae-stock": ("fx2lafw-saleae-logic.fw", "stock 8ch Saleae-clone firmware"),
+            "hantek-8ch": ("fx2lafw-hantek-6022bl.fw", "Hantek 8ch personality"),
+            "16ch": ("fx2lafw-sigrok-fx2-16ch.fw", "16ch @ 12MHz — double channels, half rate"),
+        },
+    },
+}
+
+# VID:PID -> device description for scan. Best-effort community knowledge.
+KNOWN_DEVICES = {
+    "0925:3881": "Hantek 6022BL/BE or Saleae clone (LA-mode enumeration)",
+    "1d50:608d": "sigrok fx2lafw 16ch personality (post-upload identity)",
+    "04b4:602a": "Hantek 6022BL bare FX2 (scope mode, H/P pressed — needs upload)",
+    "04b5:602a": "Hantek 6022BL scope mode (post-Ho-Ro-upload identity)",
+    "04b4:8613": "bare Cypress FX2 clone",
+    "0925:3002": "Hantek 6022BE stock enumeration",
+}
+
+CONFIG_DIR = Path.home() / ".config" / "fx2forge"
+CONFIG_PATH = CONFIG_DIR / "config.json"
+DEFAULT_FWDIR = Path.home() / ".local" / "share" / "sigrok-firmware"
+LIBRARY_DIR = Path.home() / ".local" / "share" / "fx2forge" / "library"
+
+# fx2forge ships no firmware blobs. The fx2lafw set already lives on most
+# systems via the distro package (sigrok-firmware-fx2lafw); anything missing
+# is pulled from canonical upstreams by `fx2forge fetch`, hashes pinned.
+SYSTEM_FW_DIRS = [
+    Path("/usr/share/sigrok-firmware"),
+    Path("/usr/local/share/sigrok-firmware"),
+]
+
+FX2LAFW_BUNDLE_VERSION = "0.1.7"
+FX2LAFW_BUNDLE_URL = (
+    "https://sigrok.org/download/binary/sigrok-firmware-fx2lafw/"
+    f"sigrok-firmware-fx2lafw-bin-{FX2LAFW_BUNDLE_VERSION}.tar.gz"
+)
+FX2LAFW_BUNDLE_SHA256 = "c876fd075549e7783a6d5bfc8d99a695cfc583ddbcea0217d8e3f9351d1723af"
+
+# Firmware genuinely missing from distro packages — the "common missings".
+# Open reverse-engineered builds, hash-pinned, license-attributed.
+EXTRA_FIRMWARE = {
+    "hantek-6022bl-scope.fw": {
+        "url": "https://raw.githubusercontent.com/Ho-Ro/Hantek6022API/main/Firmware/DSO6022BL/dso6022bl-firmware.hex",
+        "sha256": "9f00b3e26fb4abd2cbd75ed96431ea449f6ce21f7ae3704266c624a60eb35da6",
+        "origin": "Ho-Ro/Hantek6022API (GPL-3.0) — open scope personality, Hantek 6022BL",
+    },
+    "hantek-6022be-scope.fw": {
+        "url": "https://raw.githubusercontent.com/Ho-Ro/Hantek6022API/main/Firmware/DSO6022BE/dso6022be-firmware.hex",
+        "sha256": "7773d886de861e2a95b159f103135b06391a6433adf0727d3d1e23aec9e65cfd",
+        "origin": "Ho-Ro/Hantek6022API (GPL-3.0) — open scope personality, Hantek 6022BE",
+    },
+}
+
+
+def load_config():
+    if CONFIG_PATH.exists():
+        try:
+            return json.loads(CONFIG_PATH.read_text())
+        except json.JSONDecodeError:
+            print(f"warning: {CONFIG_PATH} is not valid json — ignoring it", file=sys.stderr)
+    return {"bindings": {}, "custom_canonicals": {}, "fwdir": str(DEFAULT_FWDIR)}
+
+
+def save_config(cfg):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n")
+
+
+def fwdir(cfg):
+    return Path(cfg.get("fwdir", str(DEFAULT_FWDIR))).expanduser()
+
+
+def canonicals(cfg):
+    merged = {k: dict(v) for k, v in KNOWN_CANONICALS.items()}
+    for name, extra in cfg.get("custom_canonicals", {}).items():
+        merged.setdefault(name, {"meaning": "user-defined slot", "vidpids": [], "devices": "", "variants": {}})
+    return merged
+
+
+def sha1(path):
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:12]
+
+
+def seed_from_system(verbose=False):
+    """Copy firmware already present in distro/system locations into the
+    library. Purely local — never touches the network. Never overwrites."""
+    LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+    copied = []
+    for d in SYSTEM_FW_DIRS:
+        if not d.is_dir():
+            continue
+        for src in sorted(d.glob("*.fw")):
+            dst = LIBRARY_DIR / src.name
+            if dst.exists():
+                continue
+            shutil.copy2(src, dst)
+            copied.append(src.name)
+    if verbose and copied:
+        print(f"library: seeded {len(copied)} blob(s) from system locations")
+    return copied
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fetch_bytes(url, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": f"fx2forge/{VERSION}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def library_entries():
+    if not LIBRARY_DIR.is_dir():
+        return []
+    return sorted(LIBRARY_DIR.glob("*.fw"))
+
+
+def resolve_link(path):
+    """What a canonical slot currently resolves to: (kind, detail)."""
+    if path.is_symlink():
+        target = os.readlink(path)
+        try:
+            real = path.resolve(strict=True)
+            return "symlink", f"{target}  ({real.name}, sha1 {sha1(real)})"
+        except FileNotFoundError:
+            return "broken-symlink", target
+    if path.exists():
+        return "file", f"plain file, sha1 {sha1(path)}"
+    return "absent", "nothing — driver falls through to system/distro firmware"
+
+
+def cmd_scan(cfg, _args):
+    print("attached USB devices matching known FX2 families:\n")
+    found = False
+    usb_root = Path("/sys/bus/usb/devices")
+    for dev in sorted(usb_root.iterdir()):
+        vid_f, pid_f = dev / "idVendor", dev / "idProduct"
+        if not vid_f.exists():
+            continue
+        vp = f"{vid_f.read_text().strip()}:{pid_f.read_text().strip()}"
+        if vp in KNOWN_DEVICES:
+            found = True
+            print(f"  {vp}  {KNOWN_DEVICES[vp]}")
+            for canon, meta in canonicals(cfg).items():
+                if vp in meta.get("vidpids", []):
+                    kind, detail = resolve_link(fwdir(cfg) / canon)
+                    print(f"         slot {canon}: {kind} — {detail}")
+    if not found:
+        print("  (none found — is the instrument plugged in? H/P button state matters)")
+    print()
+
+
+def cmd_status(cfg, _args):
+    seed_from_system()
+    print(f"fx2forge {VERSION} — firmware personality state\n")
+    print(f"driver search dir: {fwdir(cfg)}")
+    print(f"library dir:       {LIBRARY_DIR}  ({len(library_entries())} blobs)\n")
+    print("canonical slots:")
+    for canon, meta in canonicals(cfg).items():
+        kind, detail = resolve_link(fwdir(cfg) / canon)
+        print(f"  {canon}\n    meaning: {meta['meaning']}\n    state:   {kind} — {detail}")
+        for nick, (blob, desc) in meta.get("variants", {}).items():
+            have = "in library" if (LIBRARY_DIR / blob).exists() or blob == canon else "not in library"
+            print(f"    variant @{nick}: {blob} — {desc} [{have}]")
+    bound = cfg.get("bindings", {})
+    if bound:
+        print("\nuser bindings (config):")
+        for canon, variant in bound.items():
+            print(f"  {canon} -> {variant}")
+    print()
+
+
+def cmd_use(cfg, args):
+    seed_from_system()
+    canon_meta = canonicals(cfg)
+    # resolve variant nickname to blob, honouring explicit canonical choice
+    canon = args.canonical
+    variant = args.variant
+    blob = None
+    if canon is None:
+        matches = [(c, m) for c, m in canon_meta.items() if variant in m.get("variants", {})]
+        if len(matches) == 1:
+            canon, meta = matches[0]
+            blob = meta["variants"][variant][0]
+        elif len(matches) > 1:
+            print(f"variant @{variant} exists in several slots — pick one with --for:", file=sys.stderr)
+            for c, _ in matches:
+                print(f"  --for {c}", file=sys.stderr)
+            return 1
+    if canon and blob is None:
+        meta = canon_meta.get(canon)
+        if meta and variant in meta.get("variants", {}):
+            blob = meta["variants"][variant][0]
+    if blob is None:
+        # maybe the variant is a literal blob name in the library
+        candidate = LIBRARY_DIR / variant
+        if candidate.exists():
+            blob = variant
+        elif (LIBRARY_DIR / (variant + ".fw")).exists():
+            blob = variant + ".fw"
+    if canon is None or blob is None:
+        print("cannot resolve that — usage examples:", file=sys.stderr)
+        print("  fx2forge use 16ch                      # hantek LA slot, 16ch personality", file=sys.stderr)
+        print("  fx2forge use myblob --for fx2lafw-saleae-logic.fw", file=sys.stderr)
+        return 1
+    src = LIBRARY_DIR / blob
+    if not src.exists() and blob != canon:
+        print(f"variant blob not in library: {blob}", file=sys.stderr)
+        print(f"(fetch it: fx2forge fetch — or import your own: fx2forge add /path/to/{blob})", file=sys.stderr)
+        return 1
+    target_dir = fwdir(cfg)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    link = target_dir / canon
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    os.symlink(src, link)
+    cfg.setdefault("bindings", {})[canon] = variant
+    save_config(cfg)
+    print(f"linked {canon} -> {blob}  (variant @{variant})")
+    print("replug the instrument — firmware loads fresh on each attach.")
+    return 0
+
+
+def cmd_add(cfg, args):
+    seed_from_system()
+    src = Path(args.file).expanduser()
+    if not src.exists():
+        print(f"no such file: {src}", file=sys.stderr)
+        return 1
+    name = args.name or src.name
+    if not name.endswith(".fw"):
+        name += ".fw"
+    LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+    dst = LIBRARY_DIR / name
+    shutil.copy2(src, dst)
+    print(f"imported {src} -> library as {name}  (sha1 {sha1(dst)})")
+    print(f"to use it: fx2forge use {name} --for <canonical-slot>")
+    print(f"(known slots: {', '.join(canonicals(cfg))}; others can be bound freely)")
+    return 0
+
+
+# The fx2lafw 0.1.7 binary bundle contents — stable across systems.
+EXPECTED_FX2LAFW = [
+    "fx2lafw-braintechnology-usb-lps.fw",
+    "fx2lafw-cwav-usbeeax.fw",
+    "fx2lafw-cwav-usbeedx.fw",
+    "fx2lafw-cwav-usbeesx.fw",
+    "fx2lafw-cwav-usbeezx.fw",
+    "fx2lafw-cypress-fx2.fw",
+    "fx2lafw-hantek-6022be.fw",
+    "fx2lafw-hantek-6022bl.fw",
+    "fx2lafw-sainsmart-dds120.fw",
+    "fx2lafw-saleae-logic.fw",
+    "fx2lafw-sigrok-fx2-16ch.fw",
+    "fx2lafw-sigrok-fx2-8ch.fw",
+    "fx2lafw-yixingdianzi-mdso.fw",
+]
+
+
+def catalog_missing():
+    """What the curated catalog expects that the library lacks."""
+    have = {p.name for p in library_entries()}
+    fx2lafw = [n for n in EXPECTED_FX2LAFW if n not in have]
+    extra = [n for n in EXTRA_FIRMWARE if n not in have]
+    return fx2lafw, extra
+
+
+def cmd_fetch(cfg, args):
+    seeded = seed_from_system()
+    LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+    if seeded:
+        print(f"seeded {len(seeded)} blob(s) from system locations (no download needed)")
+    fx2lafw_missing, extra_missing = catalog_missing()
+    if args.check:
+        print("\ncatalog coverage (--check, no network use):")
+        print(f"  fx2lafw set: {len(EXPECTED_FX2LAFW) - len(fx2lafw_missing)}/{len(EXPECTED_FX2LAFW)} present"
+              + (f" — missing: {', '.join(fx2lafw_missing)}" if fx2lafw_missing else " — complete"))
+        for name, meta in EXTRA_FIRMWARE.items():
+            state = "missing" if name in extra_missing else "present"
+            print(f"  {name}: {state}  ({meta['origin']})")
+        if fx2lafw_missing or extra_missing:
+            print("\nrun 'fx2forge fetch' to download the missing pieces from canonical upstreams")
+        return 0 if not (fx2lafw_missing or extra_missing) else 1
+    rc = 0
+    if fx2lafw_missing:
+        print(f"downloading sigrok fx2lafw binary bundle v{FX2LAFW_BUNDLE_VERSION} (sigrok.org, canonical)...")
+        try:
+            blob = fetch_bytes(FX2LAFW_BUNDLE_URL)
+        except Exception as e:
+            print(f"  download failed: {e}", file=sys.stderr)
+            rc = 1
+            blob = None
+        if blob is not None:
+            digest = hashlib.sha256(blob).hexdigest()
+            if digest != FX2LAFW_BUNDLE_SHA256:
+                print(f"  sha256 mismatch! got {digest}", file=sys.stderr)
+                print("  refusing to extract — the upstream bits are not what we pinned", file=sys.stderr)
+                return 1
+            want = set(fx2lafw_missing)
+            extracted = []
+            with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tf:
+                for member in tf.getmembers():
+                    base = os.path.basename(member.name)
+                    if base in want and member.isfile():
+                        data = tf.extractfile(member).read()
+                        (LIBRARY_DIR / base).write_bytes(data)
+                        extracted.append(base)
+            print(f"  extracted {len(extracted)} missing blob(s) into the library (sha256 verified)")
+    else:
+        print("fx2lafw set already complete in the library")
+    for name in extra_missing:
+        meta = EXTRA_FIRMWARE[name]
+        print(f"downloading {name} — {meta['origin']}...")
+        try:
+            data = fetch_bytes(meta["url"])
+        except Exception as e:
+            print(f"  download failed: {e}", file=sys.stderr)
+            rc = 1
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != meta["sha256"]:
+            print(f"  sha256 mismatch! got {digest} — refusing to install", file=sys.stderr)
+            rc = 1
+            continue
+        (LIBRARY_DIR / name).write_bytes(data)
+        print(f"  installed (sha256 verified)")
+    fx2lafw_missing, extra_missing = catalog_missing()
+    print(f"\nlibrary now covers {len(EXPECTED_FX2LAFW) - len(fx2lafw_missing)}/{len(EXPECTED_FX2LAFW)} fx2lafw + "
+          f"{len(EXTRA_FIRMWARE) - len(extra_missing)}/{len(EXTRA_FIRMWARE)} extras")
+    return rc
+
+
+def cmd_reset(cfg, args):
+    target_dir = fwdir(cfg)
+    names = [args.canonical] if args.canonical else list(canonicals(cfg))
+    removed = False
+    for canon in names:
+        link = target_dir / canon
+        if link.is_symlink():
+            link.unlink()
+            print(f"removed link {canon} — driver returns to system/distro firmware")
+            removed = True
+        cfg.get("bindings", {}).pop(canon, None)
+    if not removed:
+        print("nothing to remove — no managed links present")
+    save_config(cfg)
+    return 0
+
+
+def cmd_doctor(cfg, _args):
+    print(f"fx2forge {VERSION} — environment check\n")
+    ok = True
+    sigrok_cli = shutil.which("sigrok-cli")
+    print(f"  sigrok-cli:                {'found: ' + sigrok_cli if sigrok_cli else 'NOT FOUND (install sigrok-cli) — symlink personalities still apply to any consumer of the firmware dir'}")
+    d = fwdir(cfg)
+    writable = os.access(d if d.exists() else d.parent, os.W_OK)
+    print(f"  firmware dir {d}: {'exists' if d.exists() else 'will be created'}, writable: {writable}")
+    if not writable:
+        ok = False
+    lib = LIBRARY_DIR
+    print(f"  library dir {lib}: {'exists' if lib.exists() else 'will be created on first use'}")
+    sysdirs = [str(d) for d in SYSTEM_FW_DIRS if d.is_dir()]
+    n_sys = sum(len(list(d.glob('*.fw'))) for d in SYSTEM_FW_DIRS if d.is_dir())
+    print(f"  system firmware sources: {', '.join(sysdirs) if sysdirs else 'none found'} ({n_sys} blobs seedable offline)")
+    fx2lafw_missing, extra_missing = catalog_missing()
+    total_missing = len(fx2lafw_missing) + len(extra_missing)
+    print(f"  catalog coverage: {len(EXPECTED_FX2LAFW) + len(EXTRA_FIRMWARE) - total_missing}/{len(EXPECTED_FX2LAFW) + len(EXTRA_FIRMWARE)}"
+          + (" — complete" if not total_missing else " — run 'fx2forge fetch' to fill the gaps"))
+    xdg = os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))
+    inside = str(d).startswith(xdg)
+    print(f"  inside XDG data home ({xdg}): {inside}  — libsigrok searches XDG data dirs for firmware")
+    if not inside:
+        print("    note: your fwdir override is outside the XDG search path; drivers may not see it")
+    print()
+    print("  everything fx2forge does is user-level; the worst reset is: fx2forge reset")
+    return 0 if ok else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="fx2forge",
+        description="user-level firmware personality manager for Cypress FX2 instruments",
+        epilog="the instrument becomes what you feed it — choose the feed.",
+    )
+    ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("scan", help="list attached FX2 devices and their personality state")
+    sub.add_parser("status", help="canonical slots, current resolution, library inventory")
+    p_use = sub.add_parser("use", help="assign a firmware personality to a slot")
+    p_use.add_argument("variant", help="variant nickname (16ch, hantek-8ch, saleae-stock) or library blob name")
+    p_use.add_argument("--for", dest="canonical", help="canonical slot filename", default=None)
+    p_add = sub.add_parser("add", help="import an exotic firmware blob into the library")
+    p_add.add_argument("file")
+    p_add.add_argument("--name", help="library name for the blob", default=None)
+    p_fetch = sub.add_parser("fetch", help="seed library from system dirs, download missings from canonical upstreams")
+    p_fetch.add_argument("--check", action="store_true", help="report catalog coverage only, no network use")
+    p_reset = sub.add_parser("reset", help="remove managed links, back to distro firmware")
+    p_reset.add_argument("canonical", nargs="?", default=None)
+    sub.add_parser("doctor", help="verify the environment end-to-end")
+
+    args = ap.parse_args()
+    cfg = load_config()
+    handler = {
+        "scan": cmd_scan,
+        "status": cmd_status,
+        "use": cmd_use,
+        "add": cmd_add,
+        "fetch": cmd_fetch,
+        "reset": cmd_reset,
+        "doctor": cmd_doctor,
+    }[args.cmd]
+    sys.exit(handler(cfg, args) or 0)
+
+
+if __name__ == "__main__":
+    main()
